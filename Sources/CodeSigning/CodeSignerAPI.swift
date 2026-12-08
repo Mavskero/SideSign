@@ -74,55 +74,22 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         debugLog("[SideSign] AppBundleSigner.signApp started")
         verboseLog("[SideSign] BundleID: \(appBundle.bundleIdentifier)")
 
-        func profile(for app: AppBundle) -> ProvisioningProfile? {
-            for p in profiles where p.bundleIdentifier == app.bundleIdentifier {
-                return p
-            }
-            return profiles.first
-        }
-
         var entitlementsByURL: [URL: String] = [:]
 
         func prepare(_ app: AppBundle) throws {
             verboseLog("[SideSign] AppBundleSigner.prepare started for: \(app.bundleIdentifier)")
 
-            guard let matchedProfile = profile(for: app) else {
+            guard let matchedProfile = Self.selectProfile(for: app.bundleIdentifier, from: profiles) else {
                 debugLog("[SideSign] AppBundleSigner.prepare error: Missing provisioning profile")
                 verboseLog("[SideSign] BundleID: \(app.bundleIdentifier)")
                 throw SignerError.missingProvisioningProfile(bundleIdentifier: app.bundleIdentifier)
             }
 
-            var filteredEntitlements = matchedProfile.entitlements
-            verboseLog("[SideSign] Original profile entitlements: \(filteredEntitlements)")
-
-            let applicationEntitlements = app.entitlements
-
-            for (key, _) in filteredEntitlements {
-                if let applicationValue = applicationEntitlements[key] {
-                    if key == "keychain-access-groups" {
-                        guard let groups = applicationValue as? [String] else {
-                            verboseLog("[SideSign] The app's keychain-access-groups entitlement is not an array of strings.")
-                            continue
-                        }
-
-                        filteredEntitlements[key] = try groups.map { group in
-                            guard let separator = group.firstIndex(of: ".") else {
-                                debugLog("[SideSign] The keychain access group does not contain a Team ID prefix")
-                                verboseLog("[SideSign] Group: '\(group)'")
-                                throw SignerError.invalidApp(cause: "The keychain access group '\(group)' does not contain a Team ID prefix.")
-                            }
-                            return matchedProfile.teamIdentifier + group[separator...]
-                        }
-                    }
-                } else if key != "application-identifier"               &&
-                          key != "com.apple.developer.team-identifier"  &&
-                          key != "get-task-allow" 
-                {
-                    filteredEntitlements.removeValue(forKey: key)
-                }
-            }
-
-            verboseLog("[SideSign] Filtered entitlements for signing: \(filteredEntitlements)")
+            let filteredEntitlements = try Self.filteredEntitlements(
+                for: app.bundleIdentifier,
+                applicationEntitlements: app.entitlements,
+                profile: matchedProfile
+            )
 
             let plist = try PropertyListSerialization.data(
                 fromPropertyList: filteredEntitlements,
@@ -218,6 +185,91 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         } catch {
             debugLog("[SideSign] AppBundleSigner.signApp failed with error: \(error)")
             throw error
+        }
+    }
+
+    internal static func selectProfile(for bundleIdentifier: String, from profiles: [ProvisioningProfile]) -> ProvisioningProfile? {
+        if let exact = profiles.first(where: { !$0.isWildcard && $0.bundleIdentifier.lowercased() == bundleIdentifier.lowercased() }) {
+            return exact
+        }
+        if let wildcard = profiles
+            .filter({ $0.isWildcard && $0.matches(bundleIdentifier: bundleIdentifier) })
+            .max(by: { $0.bundleIdentifier.count < $1.bundleIdentifier.count }) {
+            return wildcard
+        }
+        return profiles.first
+    }
+
+    internal static func filteredEntitlements(
+        for bundleIdentifier: String,
+        applicationEntitlements: [String: any Sendable],
+        profile matchedProfile: ProvisioningProfile
+    ) throws -> [String: any Sendable] {
+        var filteredEntitlements = matchedProfile.entitlements
+        verboseLog("[SideSign] Original profile entitlements: \(filteredEntitlements)")
+
+        let appIDPrefix = matchedProfile.applicationIdentifierPrefix
+        let allowedKeychainPatterns = matchedProfile.entitlements["keychain-access-groups"] as? [String]
+
+        for (key, _) in filteredEntitlements {
+            if let applicationValue = applicationEntitlements[key] {
+                if key == "keychain-access-groups" {
+                    guard let groups = applicationValue as? [String] else {
+                        verboseLog("[SideSign] The app's keychain-access-groups entitlement is not an array of strings.")
+                        continue
+                    }
+
+                    let mappedGroups = try groups.map { group -> String in
+                        guard let separator = group.firstIndex(of: ".") else {
+                            debugLog("[SideSign] The keychain access group does not contain a Team ID prefix")
+                            verboseLog("[SideSign] Group: '\(group)'")
+                            throw SignerError.invalidApp(cause: "The keychain access group '\(group)' does not contain a Team ID prefix.")
+                        }
+                        return appIDPrefix + group[separator...]
+                    }
+
+                    var deduplicated: [String] = []
+                    for group in mappedGroups {
+                        if let allowedPatterns = allowedKeychainPatterns,
+                           !Self.matchesAnyEntitlementPattern(group, patterns: allowedPatterns) {
+                            continue
+                        }
+                        if !deduplicated.contains(group) {
+                            deduplicated.append(group)
+                        }
+                    }
+
+                    if deduplicated.isEmpty {
+                        filteredEntitlements.removeValue(forKey: key)
+                    } else {
+                        filteredEntitlements[key] = deduplicated
+                    }
+                }
+            } else if key != "application-identifier"               &&
+                      key != "com.apple.developer.team-identifier"  &&
+                      key != "get-task-allow"
+            {
+                filteredEntitlements.removeValue(forKey: key)
+            }
+        }
+
+        // Wildcard profiles carry `<PREFIX>.*` (or `<PREFIX>.prefix.*`) in `application-identifier`,
+        // which AMFI/installd rejects in Mach-O code signatures. Materialize the concrete app ID.
+        if matchedProfile.isWildcard || (filteredEntitlements["application-identifier"] as? String)?.contains("*") == true {
+            filteredEntitlements["application-identifier"] = "\(appIDPrefix).\(bundleIdentifier)"
+        }
+
+        verboseLog("[SideSign] Filtered entitlements for signing: \(filteredEntitlements)")
+        return filteredEntitlements
+    }
+
+    private static func matchesAnyEntitlementPattern(_ value: String, patterns: [String]) -> Bool {
+        patterns.contains { pattern in
+            if pattern.hasSuffix("*") {
+                let prefix = String(pattern.dropLast())
+                return value.hasPrefix(prefix)
+            }
+            return value == pattern
         }
     }
 }

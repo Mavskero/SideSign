@@ -222,3 +222,43 @@ public struct ProvisioningProfile: Sendable, Codable, Equatable, Hashable, Ident
         return dict
     }
 }
+
+public extension ProvisioningProfile {
+    /// Returns true if this profile uses a wildcard App ID (such as `*` or `com.example.*`).
+    var isWildcard: Bool {
+        bundleIdentifier == "*" || bundleIdentifier.hasSuffix(".*") || bundleIdentifier.hasSuffix("*")
+    }
+
+    /// Returns true if this profile's App ID matches the given concrete bundle identifier.
+    func matches(bundleIdentifier target: String) -> Bool {
+        guard !target.isEmpty else { return false }
+        if bundleIdentifier == "*" {
+            return true
+        }
+        if bundleIdentifier.hasSuffix(".*") {
+            let prefix = String(bundleIdentifier.dropLast())
+            return target.lowercased().hasPrefix(prefix.lowercased()) && target.count > prefix.count
+        }
+        if bundleIdentifier.hasSuffix("*") {
+            let prefix = String(bundleIdentifier.dropLast())
+            return target.lowercased().hasPrefix(prefix.lowercased())
+        }
+        return bundleIdentifier.lowercased() == target.lowercased()
+    }
+
+    /// Resolves the concrete `CFBundleIdentifier` to write when signing `targetBundleIdentifier`.
+    /// Wildcard profiles preserve `targetBundleIdentifier`; explicit profiles enforce `bundleIdentifier`.
+    func resolvedBundleIdentifier(for targetBundleIdentifier: String) -> String {
+        isWildcard ? targetBundleIdentifier : bundleIdentifier
+    }
+
+    /// Extracts the App ID prefix from the profile's `application-identifier` entitlement,
+    /// falling back to `teamIdentifier` when unavailable.
+    var applicationIdentifierPrefix: String {
+        if let appID = entitlements["application-identifier"] as? String,
+           let dot = appID.firstIndex(of: ".") {
+            return String(appID[..<dot])
+        }
+        return teamIdentifier
+    }
+}
